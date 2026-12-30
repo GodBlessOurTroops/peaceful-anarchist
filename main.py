@@ -1,175 +1,216 @@
-import pygame as pg
+import os
 import sys
+import pygame as pg
 
-# Game variables
-game_width = 1280
-game_height = 800
-ground_y = 650
+# Make the relative "assets/..." paths work no matter where the game is started from
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
-
-def load_sprite_frames(path, num_frames):
-    sheet = pg.image.load(path).convert_alpha()
-    frame_width = sheet.get_width() // num_frames
-    frame_height = sheet.get_height()
-
-    frames = []
-    for i in range(num_frames):
-        frame_rect = pg.Rect(i * frame_width, 0, frame_width, frame_height)
-        frames.append(sheet.subsurface(frame_rect))
-    return frames
+from entities import Enemy, Player
+from levels import LEVELS
+from menu import draw_end_screen, draw_menu, menu_buttons
+from settings import DEBUG_PLATFORMS, START_POS, game_height, game_width
+from sound import init_sound, play_sound, toggle_mute
+from world import build_level, load_world_assets
 
 
-# Initialize the window before calling .convert() / .convert_alpha()
-pg.init()
-windows = pg.display.set_mode((game_width, game_height))
-pg.display.set_caption("Game")
-clock = pg.time.Clock()
-font = pg.font.SysFont("Arial", 32)
-
-game_state = "menu"
-start_button = pg.Rect(0,0,200,60)
-start_button.center = (game_width // 2, game_height // 2)
+def quit_game():
+    pg.quit()
+    sys.exit()
 
 
-# Images
-background_image = pg.transform.scale(
-    pg.image.load("assets/Background_grassy.png").convert(),
-    (game_width, game_height),
-)
+def load_level(number, assets):
+    """Build everything for one level and put the player at its start."""
+    level = build_level(number, assets)
+    player = Player(START_POS)
+    level["player"] = player
+    level["all_sprites"] = pg.sprite.Group(player)
+    level["enemies"] = [Enemy(*patrol) for patrol in level["enemy_spawns"]]
+    level["bullets"] = []
+    level["enemy_bullets"] = []
+    return level
 
 
-class Player(pg.sprite.Sprite):
-    def __init__(self, pos):
-        super().__init__()
+def main():
+    # ---------------- Initialize window ----------------
+    pg.mixer.pre_init(44100, -16, 1, 512)   # small buffer = less sound delay
+    pg.init()
+    windows = pg.display.set_mode((game_width, game_height))
+    pg.display.set_caption("Game")
+    clock = pg.time.Clock()
+    font = pg.font.SysFont("Arial", 32)
+    big_font = pg.font.SysFont("Arial", 72)
 
-        self.animations = {
-            "idle": load_sprite_frames("assets/Cowboy_1/Idle.png", num_frames=6),
-            "run": load_sprite_frames("assets/Cowboy_1/Run.png", num_frames=12),
-            "jump": load_sprite_frames("assets/Cowboy_1/Jump.png", num_frames=10),
-        }
+    init_sound()
+    assets = load_world_assets()
+    current = load_level(0, assets)
+    game_state = "menu"
+    paused_frame = None     # picture of the game, shown behind the pause menu
 
-        self.animation_speeds = {
-            "idle": 0.15,
-            "run": 0.08,
-            "jump": 0.07,
-        }
+    def start_level(number):
+        nonlocal current, game_state
+        current = load_level(number, assets)
+        game_state = "playing"
 
-        self.state = "idle"
-        self.frame_index = 0
-        self.animation_timer = 0.0
-        self.facing_right = True
+    def set_state(state):
+        nonlocal game_state
+        game_state = state
 
-        self.image = self.animations[self.state][self.frame_index]
-        self.rect = self.image.get_rect(midbottom=pos)
-        self.ground_y = pos[1]
+    # ---------------- Main loop ----------------
+    while True:
+        # Cap dt so a lag spike (e.g. dragging the window) can't push you through platforms
+        dt = min(clock.tick(60) / 1000.0, 1 / 30)
+        mouse_pos = pg.mouse.get_pos()
 
-        # Movement & jump physics
-        self.speed = 300
-        self.vel_y = 0
-        self.gravity = 1400
-        self.jump_speed = -550
-        self.on_ground = True
+        for event in pg.event.get():
+            if event.type == pg.QUIT:
+                quit_game()
 
-    def handle_input(self, dt):
-        keys = pg.key.get_pressed()
-        dx = 0
+            if event.type == pg.KEYDOWN and event.key == pg.K_m:   # M = mute music
+                toggle_mute("music")
 
-        if keys[pg.K_LEFT] or keys[pg.K_a]:
-            dx = -1
-            self.facing_right = False
-        elif keys[pg.K_RIGHT] or keys[pg.K_d]:
-            dx = 1
-            self.facing_right = True
-
-        if (keys[pg.K_SPACE] or keys[pg.K_w] or keys[pg.K_UP]) and self.on_ground:
-            self.vel_y = self.jump_speed
-            self.on_ground = False
-
-        # Horizontal movement & screen bounds
-        self.rect.x += dx * self.speed * dt
-        self.rect.clamp_ip(windows.get_rect())
-
-        # Vertical movement & floor check
-        self.vel_y += self.gravity * dt
-        self.rect.y += self.vel_y * dt
-
-        if self.rect.bottom >= self.ground_y:
-            self.rect.bottom = self.ground_y
-            self.vel_y = 0
-            self.on_ground = True
-
-        # State priority: jump > run > idle
-        if not self.on_ground:
-            new_state = "jump"
-        elif dx != 0:
-            new_state = "run"
-        else:
-            new_state = "idle"
-
-        if new_state != self.state:
-            self.state = new_state
-            self.frame_index = 0
-            self.animation_timer = 0.0
-
-    def animate(self, dt):
-        frames = self.animations[self.state]
-        frame_duration = self.animation_speeds[self.state]
-
-        self.animation_timer += dt
-        if self.animation_timer >= frame_duration:
-            self.animation_timer -= frame_duration
-            if self.state == "jump":
-                self.frame_index = min(self.frame_index + 1, len(frames) - 1)
-            else:
-                self.frame_index = (self.frame_index + 1) % len(frames)
-
-        frame = frames[self.frame_index]
-        if not self.facing_right:
-            frame = pg.transform.flip(frame, True, False)
-
-        bottom_center = self.rect.midbottom
-        self.image = frame
-        self.rect = self.image.get_rect(midbottom=bottom_center)
-
-    def update(self, dt):
-        self.handle_input(dt)
-        self.animate(dt)
-
-
-player = Player((400, ground_y))
-all_sprites = pg.sprite.Group(player)
-
-while True:
-    dt = clock.tick(60) / 1000.0
-
-    mouse_pos = pg.mouse.get_pos()
-
-    for event in pg.event.get():
-        if event.type == pg.QUIT:
-            pg.quit()
-            exit()
-
-        if game_state == "menu":
-            if event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
-                if start_button.collidepoint(mouse_pos):
+            if event.type == pg.KEYDOWN and event.key == pg.K_ESCAPE:
+                if game_state == "playing":
+                    paused_frame = windows.copy()
+                    game_state = "paused"
+                elif game_state == "paused":
                     game_state = "playing"
+                elif game_state != "menu":      # from the win / game over screens
+                    game_state = "menu"
 
-    if game_state == "menu":
-        windows.fill((30, 30, 30))
-        # Draw Start button with hover effect
-        color = (170, 170, 170) if start_button.collidepoint(mouse_pos) else (100, 100, 100)
-        pg.draw.rect(windows, color, start_button, border_radius=8)
+            elif game_state in ("menu", "paused"):
+                if event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
+                    buttons = menu_buttons(game_state, start_level, set_state, quit_game)
+                    for rect, _, action in buttons:
+                        if rect.collidepoint(event.pos):
+                            action()
+                            break
 
-        # Center the text inside the button
-        text_surf = font.render("Start", True, (255, 255, 255))
-        text_rect = text_surf.get_rect(center=start_button.center)
-        windows.blit(text_surf, text_rect)
+            elif game_state == "playing":
+                key_shot = event.type == pg.KEYDOWN and event.key in (pg.K_f, pg.K_j)
+                mouse_shot = event.type == pg.MOUSEBUTTONDOWN and event.button == 1
+                if key_shot or mouse_shot:
+                    bullet = current["player"].shoot()
+                    if bullet:
+                        current["bullets"].append(bullet)
 
-    elif game_state == "playing":
+            elif game_state in ("level_complete", "won", "game_over"):
+                if event.type == pg.KEYDOWN and event.key in (pg.K_r, pg.K_RETURN):
+                    if game_state == "level_complete":
+                        start_level(current["number"] + 1)
+                    elif game_state == "won":
+                        start_level(0)
+                    else:
+                        start_level(current["number"])       # retry the same level
+
+        if game_state in ("menu", "paused"):
+            buttons = menu_buttons(game_state, start_level, set_state, quit_game)
+            draw_menu(windows, game_state, mouse_pos, paused_frame, font, big_font, buttons)
+
+        elif game_state == "playing":
+            player = current["player"]
+            enemies = current["enemies"]
+            bullets = current["bullets"]
+            enemy_bullets = current["enemy_bullets"]
+            solid_rects = current["solid_rects"]
+            world_width = current["world_width"]
+
+            # 1) Physics / animation
+            current["all_sprites"].update(dt, solid_rects, world_width)
+
+            for bullet in bullets[:]:
+                bullet.update(dt)
+                target = bullet.rect.collidelist([enemy.rect for enemy in enemies])
+                if target != -1:
+                    enemies.pop(target)
+                    play_sound("hit")
+                    bullets.remove(bullet)
+                elif bullet.life <= 0 or bullet.rect.collidelist(solid_rects) != -1:
+                    bullets.remove(bullet)
+
+            for enemy in enemies[:]:
+                enemy_bullet = enemy.update(dt, player)
+                if enemy_bullet:
+                    enemy_bullets.append(enemy_bullet)
+                if player.rect.colliderect(enemy.rect):
+                    if player.vel_y > 0 and player.rect.bottom - enemy.rect.top < 25:
+                        enemies.remove(enemy)          # stomped from above
+                        player.vel_y = -400            # small bounce
+                        play_sound("hit")
+                    else:
+                        game_state = "game_over"
+
+            # Enemy projectiles travel toward the player and are stopped by platforms.
+            for bullet in enemy_bullets[:]:
+                bullet.update(dt)
+                if bullet.rect.colliderect(player.rect):
+                    enemy_bullets.remove(bullet)
+                    game_state = "game_over"
+                elif bullet.life <= 0 or bullet.rect.collidelist(solid_rects) != -1:
+                    enemy_bullets.remove(bullet)
+
+            # 2) Clamped camera
+            camera_x = player.rect.centerx - game_width // 2
+            camera_x = max(0, min(camera_x, world_width - game_width))
+
+            # 3) Tiled background
+            bg_width = assets["bg_width"]
+            start_x = -(camera_x % bg_width)
+            for x in range(start_x, game_width, bg_width):
+                windows.blit(assets["bg"], (x, assets["bg_y"]))
+
+            # Paint the pits over the background's grass
+            for pit_x, pit_width in current["pits"]:
+                pg.draw.rect(windows, (30, 42, 82), (pit_x - camera_x, 560, pit_width, game_height - 560))
+
+            # 4) Draw platforms (only visible ones)
+            screen_rect = windows.get_rect()
+            for surf, rect in current["platform_surfs"]:
+                draw_rect = rect.move(-camera_x, 0)
+                if screen_rect.colliderect(draw_rect):
+                    windows.blit(surf, draw_rect)
+
+            if DEBUG_PLATFORMS:
+                for plat in current["platforms"]:
+                    pg.draw.rect(windows, (255, 0, 0), plat.move(-camera_x, 0), 2)
+
+            # Exit door (drawn before the player so he walks in front of it)
+            windows.blit(assets["door_image"], current["door_rect"].move(-camera_x, 0))
+
+            for enemy in enemies:
+                enemy.draw(windows, camera_x, dt)
+
+            for bullet in enemy_bullets:
+                pg.draw.rect(windows, (235, 75, 55), bullet.rect.move(-camera_x, 0), border_radius=3)
+
+            for bullet in bullets:
+                pg.draw.rect(windows, (255, 220, 90), bullet.rect.move(-camera_x, 0))
+
+            # 5) Player shifted by camera
+            image_rect = player.image.get_rect(midbottom=player.rect.midbottom)
+            windows.blit(player.image, image_rect.move(-camera_x, 0))
+
+            hint = font.render(
+                f"Level {current['number'] + 1}/{len(LEVELS)}    F or click: shoot    Avoid enemy fire    Esc: pause",
+                True,
+                (20, 20, 40),
+            )
+            windows.blit(hint, (16, 12))
+
+            if game_state == "playing":
+                if player.rect.colliderect(current["door_trigger"]):
+                    last = current["number"] == len(LEVELS) - 1
+                    game_state = "won" if last else "level_complete"
+                elif player.rect.top > game_height:      # fell into a pit
+                    game_state = "game_over"
+
+            if game_state != "playing":                  # the game just ended
+                play_sound("lose" if game_state == "game_over" else "win")
+
+        elif game_state in ("level_complete", "won", "game_over"):
+            draw_end_screen(windows, game_state, current["number"], font, big_font)
+
+        pg.display.flip()
 
 
-        all_sprites.update(dt)
-
-        windows.blit(background_image, (0, 0))
-        all_sprites.draw(windows)
-    pg.display.flip()
+if __name__ == "__main__":
+    main()
